@@ -1,0 +1,14 @@
+# Python
+__pycache__/
+*.pyc
+.venv/
+
+# Vídeos renderizados (pesan; se copian aparte a la VM)
+out/
+*.mp4
+
+# Graphify (grafo local, no se versiona)
+graphify-out/
+
+# Ficheros temporales del render
+*.log
