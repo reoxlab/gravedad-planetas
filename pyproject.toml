@@ -4,9 +4,9 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "gravedad-planetas"
-version = "1.0.0"
+version = "1.1.0"
 requires-python = ">=3.11"
-dependencies = ["numpy", "pygame"]
+dependencies = ["numpy", "Pillow", "pygame"]
 
 [project.optional-dependencies]
 dev = ["pytest"]

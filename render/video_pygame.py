@@ -1,11 +1,15 @@
-"""Render de la serie «Gravedad planetas» con pygame, en modo headless.
+"""Render de la serie «Gravedad planetas» v1.1.0 con pygame (esqueleto maestro).
 
-Cada episodio (1080×1920, 30 fps) enfrenta a la Tierra contra otro
-cuerpo del Sistema Solar: la misma bola lanzada hacia arriba a la vez
-con v0 = 20 m/s, sin resistencia del aire, con las gráficas en vivo de
-velocidad y aceleración. Los fotogramas se envían por tubería a ffmpeg
-y luego se mezcla la música. Animación con Python (pygame): aquí no
-hay flujo que simular, así que no hay crédito OpenFOAM.
+Cada episodio dura exactamente 45,0 s (1080×1920, 30 fps, h264 + audio)
+y enfrenta a la Tierra contra otro cuerpo del Sistema Solar con v0 = 20 m/s
+sin resistencia del aire. Sigue el esqueleto maestro Reox Lab:
+  0–3 s   Gancho (lanzamiento ya en movimiento desde el fotograma 0)
+  3–10 s  Referencia (gravedad de Tierra frente al cuerpo, una cifra/plano)
+  10–20 s Cambio (subida y divergencia con gráficas en vivo de v y a)
+  20–24 s Núcleo técnico (código fijo de src/gravedad_planetas/fisica.py)
+  24–36 s Contraste (barras de h_max y t_vuelo a la misma escala)
+  36–42 s Veredicto (cifras medidas de ambos cuerpos)
+  42–45 s Tarjeta final única (fondo vino #80001E)
 """
 
 import argparse
@@ -19,6 +23,8 @@ import sys
 os.environ.setdefault("SDL_VIDEODRIVER", "dummy")
 os.environ.setdefault("PYGAME_HIDE_SUPPORT_PROMPT", "1")
 
+import numpy as np  # noqa: E402
+from PIL import Image, ImageDraw, ImageFont  # noqa: E402
 import pygame  # noqa: E402
 
 # Añade src/ al path para importar la física y el dibujo sin instalar.
@@ -31,6 +37,7 @@ from gravedad_planetas.fisica import (  # noqa: E402
     altura,
     formatea,
     resumen_cuerpo,
+    tiempo_subida,
     tiempo_vuelo,
     velocidad,
     veredicto,
@@ -47,22 +54,38 @@ DORADO = "#CCA757"
 BLANCO = "#F8F3EA"
 SUAVE = "#BFBBC4"
 AMARILLO = "#FFD23F"
-ROJO = "#FF6B6B"
 FUENTE = "/home/rixuko/.fonts/Montserrat-Variable.ttf"
+FUENTE_MONO = "/usr/share/fonts/truetype/dejavu/DejaVuSansMono-Bold.ttf"
+LOGO_V2 = "/home/rixuko/logotipo-horizontal-v2-blanco.png"
 MUSICA = Path(__file__).resolve().parent.parent / "assets" / "heroic-age.mp3"
 
-# Duración en segundos de cada escena fija (el vuelo depende del cuerpo).
-DUR_PORTADA = 5.0
-DUR_INTRO = 3.5
-DUR_COMPARACION = 4.0
+# Duraciones exactas del esqueleto maestro (45,0 s totales en los 8 episodios).
+DUR_GANCHO = 3.0
+DUR_REFERENCIA = 7.0
+DUR_CAMBIO = 10.0
+DUR_NUCLEO = 4.0
+DUR_CONTRASTE = 12.0
 DUR_VEREDICTO = 6.0
-DUR_SUSCRIPCION = 5.0
-# Factor de cámara lenta del episodio del Sol (su vuelo dura 0,15 s).
+DUR_TARJETA_FINAL = 3.0
+
+# Factor de cámara lenta del episodio del Sol (su vuelo real dura 0,15 s).
 CAMARA_LENTA_SOL = 20.0
-# Altura del suelo en la escena del vuelo, en píxeles.
-SUELO_Y = 1120
 # Radio de la bola lanzada, en píxeles.
-RADIO_BOLA = 26
+RADIO_BOLA = 24
+# Escala vertical del episodio del Sol durante la ventana ×20 (en m).
+H_ESCALA_SOL = 3.1
+
+# Fragmento real de src/gravedad_planetas/fisica.py mostrado en 20–24 s.
+FRAGMENTO_CODIGO = [
+    "def altura(t, v0=V0, g=9.81):",
+    "    return v0 * t - 0.5 * g * t * t",
+    "",
+    "def velocidad(t, v0=V0, g=9.81):",
+    "    return v0 - g * t",
+    "",
+    "def altura_maxima(v0=V0, g=9.81):",
+    "    return v0 * v0 / (2.0 * g)",
+]
 
 
 def _color(hexadecimal):
@@ -78,27 +101,136 @@ def _color(hexadecimal):
 
 
 @lru_cache(maxsize=None)
+def _cargar_fuente_pil(tam, peso):
+    """Carga Montserrat-Variable.ttf en Pillow con el peso tipográfico pedido.
+
+    Permite usar pesos reales (500, 600, 700, 800) en lugar de la
+    instancia fina por defecto de SDL_ttf.
+
+    Parámetros:
+        tam: tamaño en puntos.
+        peso: peso de la fuente variable (100 a 900).
+    Devuelve:
+        Instancia PIL.ImageFont.FreeTypeFont, o None si falta el archivo.
+    """
+    if not Path(FUENTE).exists():
+        return None
+    fuente = ImageFont.truetype(FUENTE, tam)
+    if hasattr(fuente, "set_variation_by_axes"):
+        fuente.set_variation_by_axes([peso])
+    return fuente
+
+
+@lru_cache(maxsize=None)
 def cargar_fuente(tam):
-    """Devuelve una fuente Montserrat del tamaño pedido.
+    """Devuelve una fuente pygame de respaldo para medición simple.
 
     Parámetros:
         tam: tamaño en puntos.
     Devuelve:
-        pygame.font.Font con Montserrat, o la fuente por defecto si el
-        archivo no existe en esta máquina.
+        pygame.font.Font con Montserrat o fuente por defecto.
     """
     if Path(FUENTE).exists():
         return pygame.font.Font(FUENTE, tam)
     return pygame.font.Font(None, tam)
 
 
-def dividir_texto(texto, fuente, ancho_max):
+@lru_cache(maxsize=None)
+def cargar_fuente_mono(tam):
+    """Devuelve una fuente monoespaciada para el fragmento técnico.
+
+    Parámetros:
+        tam: tamaño en puntos.
+    Devuelve:
+        pygame.font.Font con DejaVu Sans Mono Bold o fuente por defecto.
+    """
+    if Path(FUENTE_MONO).exists():
+        return pygame.font.Font(FUENTE_MONO, tam)
+    return pygame.font.Font(None, tam)
+
+
+def _medir_texto(texto, tam, peso=600):
+    """Devuelve (ancho, alto) en píxeles de una línea con el peso pedido.
+
+    Parámetros:
+        texto: cadena en una sola línea.
+        tam: tamaño en puntos.
+        peso: peso tipográfico (500–800).
+    Devuelve:
+        Tupla (ancho, alto) en píxeles.
+    """
+    f_pil = _cargar_fuente_pil(tam, peso)
+    if f_pil is not None:
+        bbox = f_pil.getbbox(texto)
+        if bbox is None:
+            return (0, tam)
+        return (bbox[2] - bbox[0], bbox[3] - bbox[1])
+    return cargar_fuente(tam).size(texto)
+
+
+@lru_cache(maxsize=4096)
+def _render_linea_surface(texto, tam, color_hex, peso=600):
+    """Renderiza una línea de texto Montserrat con peso real y la cachea.
+
+    Parámetros:
+        texto: cadena en una sola línea.
+        tam: tamaño en puntos.
+        color_hex: color en formato #RRGGBB.
+        peso: peso tipográfico (500–800).
+    Devuelve:
+        Superficie pygame RGBA lista para blitear.
+    """
+    f_pil = _cargar_fuente_pil(tam, peso)
+    if f_pil is None:
+        return cargar_fuente(tam).render(texto, True, _color(color_hex))
+    bbox = f_pil.getbbox(texto)
+    if bbox is None:
+        return pygame.Surface((1, tam), pygame.SRCALPHA)
+    ascent, descent = f_pil.getmetrics()
+    ancho = max(1, bbox[2] - bbox[0] + 6)
+    alto = max(1, ascent + descent + 4)
+    img = Image.new("RGBA", (ancho, alto), (0, 0, 0, 0))
+    draw = ImageDraw.Draw(img)
+    r, g, b = _color(color_hex)
+    draw.text((3 - bbox[0], 2), texto, font=f_pil, fill=(r, g, b, 255))
+    return pygame.image.frombuffer(img.tobytes(), img.size, "RGBA").copy()
+
+
+@lru_cache(maxsize=None)
+def cargar_logo_v2(alto_px):
+    """Carga el logotipo horizontal v2 blanco recortado y nítido.
+
+    Usa remuestreo LANCZOS y refuerza ligeramente el canal alfa de los
+    trazos finos de la «R» de circuito para que mantenga buen contraste
+    sobre el fondo vino #80001E.
+
+    Parámetros:
+        alto_px: altura deseada en píxeles (el ancho sigue la proporción).
+    Devuelve:
+        Superficie pygame RGBA con el logo escalado, o None si falta.
+    """
+    ruta = Path(LOGO_V2)
+    if not ruta.exists():
+        return None
+    im = Image.open(str(ruta)).convert("RGBA")
+    recorte = im.crop(im.getbbox())
+    ancho_px = max(1, int(round(recorte.width * alto_px / recorte.height)))
+    escalada = recorte.resize((ancho_px, alto_px), Image.Resampling.LANCZOS)
+    arr = np.array(escalada, dtype=np.float32)
+    arr[..., 3] = np.clip(arr[..., 3] * 2.2, 0.0, 255.0)
+    nitida = Image.fromarray(arr.astype(np.uint8), "RGBA")
+    return pygame.image.frombuffer(nitida.tobytes(), nitida.size,
+                                   "RGBA").copy()
+
+
+def dividir_texto(texto, tam, ancho_max, peso=600):
     """Divide un texto en líneas que quepan en ancho_max píxeles.
 
     Parámetros:
         texto: cadena a dividir (sin saltos de línea).
-        fuente: fuente pygame con la que se mide.
+        tam: tamaño de fuente en puntos.
         ancho_max: ancho máximo en píxeles por línea.
+        peso: peso tipográfico para medir el ancho.
     Devuelve:
         Lista de líneas (cadenas).
     """
@@ -106,7 +238,7 @@ def dividir_texto(texto, fuente, ancho_max):
     lineas, actual = [], ""
     for palabra in palabras:
         prueba = f"{actual} {palabra}".strip()
-        if fuente.size(prueba)[0] <= ancho_max:
+        if _medir_texto(prueba, tam, peso)[0] <= ancho_max:
             actual = prueba
         else:
             if actual:
@@ -118,45 +250,40 @@ def dividir_texto(texto, fuente, ancho_max):
 
 
 def dibujar_texto(surf, texto, tam, color, x_centro, y, ancho_max=960,
-                  interlineado=1.25):
-    """Dibuja un texto centrado en x_centro, con salto de línea automático.
-
-    La fuente variable carga su instancia fina: a partir de 48 pt se
-    engrosa dibujando la misma línea con un píxel de desplazamiento.
+                  interlineado=1.25, peso=None, alineacion="centro"):
+    """Dibuja un texto Montserrat con salto automático y peso legible.
 
     Parámetros:
         surf: superficie pygame donde dibujar.
         texto: texto (puede llevar saltos de línea con \\n).
         tam: tamaño de fuente en puntos.
         color: color en formato #RRGGBB.
-        x_centro: coordenada x del centro del bloque.
+        x_centro: coordenada x de referencia (centro o borde izquierdo).
         y: coordenada y superior del bloque.
         ancho_max: ancho máximo del bloque en píxeles.
         interlineado: factor de interlineado.
+        peso: peso tipográfico (None = 800 si tam >= 42, si no 600).
+        alineacion: "centro" o "izquierda".
     Devuelve:
         Coordenada y justo debajo del bloque dibujado.
     """
-    fuente = cargar_fuente(tam)
-    negrita = tam >= 48
+    peso_uso = (800 if tam >= 42 else 600) if peso is None else peso
     yy = y
     for parrafo in texto.split("\n"):
-        for linea in dividir_texto(parrafo, fuente, ancho_max):
-            img = fuente.render(linea, True, _color(color))
-            xx = x_centro - img.get_width() // 2
-            if negrita:
-                surf.blit(img, (xx - 1, yy))
-                surf.blit(img, (xx + 1, yy))
+        for linea in dividir_texto(parrafo, tam, ancho_max, peso_uso):
+            img = _render_linea_surface(linea, tam, color, peso_uso)
+            if alineacion == "izquierda":
+                xx = x_centro
+            else:
+                xx = x_centro - img.get_width() // 2
             surf.blit(img, (xx, yy))
             yy += int(tam * interlineado)
     return yy
 
 
 def dibujar_texto_fondo(surf, texto, tam, color, x_centro, y,
-                        fondo=(19, 19, 21, 190)):
+                        fondo=(19, 19, 21, 215), borde=None, peso=700):
     """Dibuja un texto centrado sobre una pastilla oscura semitransparente.
-
-    Sirve para las etiquetas que se mueven sobre el fondo estrellado
-    (altura de la bola, tiempo), para que siempre se lean.
 
     Parámetros:
         surf: superficie pygame donde dibujar.
@@ -166,23 +293,31 @@ def dibujar_texto_fondo(surf, texto, tam, color, x_centro, y,
         x_centro: coordenada x del centro de la pastilla.
         y: coordenada y superior de la pastilla.
         fondo: color RGBA de la pastilla.
+        borde: color #RRGGBB opcional del borde de 2 px.
+        peso: peso tipográfico del texto.
     Devuelve:
         Coordenada y justo debajo de la pastilla dibujada.
     """
-    fuente = cargar_fuente(tam)
-    img = fuente.render(texto, True, _color(color))
-    ancho = img.get_width() + 28
-    alto = img.get_height() + 14
+    img = _render_linea_surface(texto, tam, color, peso)
+    ancho = img.get_width() + 36
+    alto = img.get_height() + 18
     pastilla = pygame.Surface((ancho, alto), pygame.SRCALPHA)
     pygame.draw.rect(pastilla, fondo, (0, 0, ancho, alto),
                      border_radius=alto // 2)
+    if borde is not None:
+        pygame.draw.rect(pastilla, _color(borde), (0, 0, ancho, alto),
+                         width=2, border_radius=alto // 2)
     surf.blit(pastilla, (x_centro - ancho // 2, y))
-    surf.blit(img, (x_centro - img.get_width() // 2, y + 7))
+    tx = x_centro - img.get_width() // 2
+    ty = y + (alto - img.get_height()) // 2
+    surf.blit(img, (tx, ty))
     return y + alto
 
 
 def cabecera(surf):
-    """Dibuja la banda superior vino con la marca Reox Lab.
+    """Dibuja la banda superior vino con el logo v2 gráfico y el lema.
+
+    Presente desde el fotograma 0 hasta el inicio de la tarjeta final.
 
     Parámetros:
         surf: superficie pygame donde dibujar.
@@ -190,13 +325,29 @@ def cabecera(surf):
         None.
     """
     pygame.draw.rect(surf, _color(VINO), (0, 0, ANCHO, 104))
-    fuente = cargar_fuente(64)
-    img = fuente.render("REOX LAB", True, _color(BLANCO))
-    surf.blit(img, (48, 18))
-    fuente2 = cargar_fuente(30)
-    img2 = fuente2.render("Ciencia y tecnología sin humo",
-                          True, _color(DORADO))
-    surf.blit(img2, (ANCHO - 48 - img2.get_width(), 34))
+    logo = cargar_logo_v2(54)
+    if logo is not None:
+        surf.blit(logo, (40, (104 - logo.get_height()) // 2))
+    else:
+        img = _render_linea_surface("REOX LAB", 54, BLANCO, 800)
+        surf.blit(img, (44, (104 - img.get_height()) // 2))
+    img2 = _render_linea_surface("Ciencia y tecnología sin humo",
+                                 26, DORADO, 600)
+    tx = ANCHO - 40 - img2.get_width()
+    surf.blit(img2, (tx, (104 - img2.get_height()) // 2))
+
+
+def pastilla_simulado(surf):
+    """Dibuja la pastilla fija «Simulado con Python» bajo la cabecera (y ≈ 130–200).
+
+    Parámetros:
+        surf: superficie pygame donde dibujar.
+    Devuelve:
+        None.
+    """
+    dibujar_texto_fondo(
+        surf, "Simulado con Python", 24, BLANCO, ANCHO // 2, 126,
+        fondo=(28, 28, 34, 225), borde="#4B4752", peso=600)
 
 
 def dibujar_onda(surf, x0, x1, y_centro, amplitud, lambda_px, fase,
@@ -246,41 +397,22 @@ def blitear_ajustado(surf, imagen, cx, cy, max_ancho, max_alto):
     return rect
 
 
-def duracion_vuelo_mostrado(clave):
-    """Devuelve cuánto dura en pantalla la escena del vuelo, en s.
-
-    Parámetros:
-        clave: clave del cuerpo rival del episodio.
-    Devuelve:
-        Duración en segundos: el vuelo más largo de los dos cuerpos
-        más una pausa final; en el Sol, dos lanzamientos a cámara
-        lenta ×20 más la pausa.
-    """
-    t_max = max(tiempo_vuelo(V0, CUERPOS["tierra"]["g"]),
-                tiempo_vuelo(V0, CUERPOS[clave]["g"]))
-    if clave == "sol":
-        # El vuelo del Sol dura 0,15 s: dos lanzamientos a cámara
-        # lenta ×20 (el tiempo largo es el del Sol, no el de la Tierra).
-        return 2 * tiempo_vuelo(V0, CUERPOS["sol"]["g"]) * CAMARA_LENTA_SOL + 1.2
-    return t_max + 1.2
-
-
 def duraciones(clave):
-    """Devuelve las duraciones de cada escena del episodio, en s.
+    """Devuelve las duraciones exactas de cada escena (45,0 s totales).
 
     Parámetros:
         clave: clave del cuerpo rival del episodio.
     Devuelve:
-        Diccionario escena -> duración en segundos, y "total" con la
-        duración total del episodio.
+        Diccionario escena -> duración en segundos, y "total" = 45,0 s.
     """
     partes = {
-        "portada": DUR_PORTADA,
-        "intro": DUR_INTRO,
-        "vuelo": duracion_vuelo_mostrado(clave),
-        "comparacion": DUR_COMPARACION,
+        "gancho": DUR_GANCHO,
+        "referencia": DUR_REFERENCIA,
+        "cambio": DUR_CAMBIO,
+        "nucleo": DUR_NUCLEO,
+        "contraste": DUR_CONTRASTE,
         "veredicto": DUR_VEREDICTO,
-        "suscripcion": DUR_SUSCRIPCION,
+        "tarjeta_final": DUR_TARJETA_FINAL,
     }
     partes["total"] = sum(partes.values())
     return partes
@@ -291,7 +423,7 @@ def fondo_estrellado():
 
     Devuelve:
         Superficie pygame con el fondo del vídeo (se reutiliza en
-        todas las escenas del episodio).
+        todas las escenas del episodio salvo la tarjeta final).
     """
     surf = pygame.Surface((ANCHO, ALTO))
     surf.fill(_color(FONDO))
@@ -299,43 +431,159 @@ def fondo_estrellado():
     return surf
 
 
-# --- Escenas ---
+# --- Mapeo temporal continuo de la física (0–24 s) ---
 
-def escena_portada(surf, fondo, clave, episodio_num, t, tg):
-    """Portada del episodio: planeta rival grande, título y gravedades.
+def _tiempo_fisica(clave, t_global):
+    """Mapea el tiempo del vídeo (0–24 s) al tiempo físico del lanzamiento.
+
+    En el fotograma 0 las bolas ya están subiendo en movimiento; durante
+    Referencia (3–10 s) siguen subiendo en cámara lenta para señalar
+    sus gravedades; en Cambio (10–20 s) completan subida, divergencia y
+    aterrizaje junto a las gráficas; en Núcleo (20–24 s) siguen animadas
+    detrás del código. El Sol usa cámara lenta ×20 con dos lanzamientos.
 
     Parámetros:
-        surf: superficie pygame donde dibujar el fotograma.
-        fondo: superficie con el fondo estrellado.
         clave: clave del cuerpo rival del episodio.
-        episodio_num: número de episodio en la serie (1-8).
-        t: tiempo local dentro de la escena, en s.
-        tg: tiempo global del vídeo, en s (anima la onda).
+        t_global: instante global del vídeo en s.
+    Devuelve:
+        Tupla (t_real, t_mostrado, texto_info) para dibujar carriles y trazas.
+    """
+    g_t = CUERPOS["tierra"]["g"]
+    g_r = CUERPOS[clave]["g"]
+    if clave == "sol":
+        dur_lanz = tiempo_vuelo(V0, g_r) * CAMARA_LENTA_SOL  # ~2,92 s
+        if t_global < DUR_GANCHO:
+            # 0–3 s: primer lanzamiento en ×20 ya iniciado desde t=0.
+            t_m = min(dur_lanz,
+                      0.28 + (t_global / DUR_GANCHO) * (dur_lanz - 0.28))
+            return t_m / CAMARA_LENTA_SOL, t_m, "Cámara lenta ×20"
+        if t_global < DUR_GANCHO + DUR_REFERENCIA:
+            # 3–10 s: ascenso lento en ×20 para señalar g de ambos cuerpos.
+            frac = (t_global - DUR_GANCHO) / DUR_REFERENCIA
+            t_r = 0.014 + frac * 0.044
+            return t_r, t_r * CAMARA_LENTA_SOL, "Cámara lenta ×20"
+        if t_global < DUR_GANCHO + DUR_REFERENCIA + DUR_CAMBIO:
+            # 10–20 s: dos lanzamientos seguidos a ×20 exactos.
+            t_c = t_global - (DUR_GANCHO + DUR_REFERENCIA)
+            pausa = 0.66
+            if t_c < dur_lanz:
+                t_m = t_c
+                info = f"t = {formatea(t_m, 1)} s · lanzamiento 1 de 2"
+            elif t_c < dur_lanz + pausa:
+                t_m = dur_lanz
+                info = f"t = {formatea(t_m, 1)} s · lanzamiento 1 de 2"
+            elif t_c < 2 * dur_lanz + pausa:
+                t_m = t_c - (dur_lanz + pausa)
+                info = f"t = {formatea(t_m, 1)} s · lanzamiento 2 de 2"
+            else:
+                t_m = dur_lanz
+                info = f"t = {formatea(t_m, 1)} s · lanzamiento 2 de 2"
+            return t_m / CAMARA_LENTA_SOL, t_m, info
+        # 20–24 s (Núcleo técnico): ciclo vivo detrás del código.
+        t_n = (t_global - 20.0) % dur_lanz
+        return t_n / CAMARA_LENTA_SOL, t_n, "Cámara lenta ×20"
+
+    t_sub_min = min(tiempo_subida(V0, g_t), tiempo_subida(V0, g_r))
+    t_vuelo_max = max(tiempo_vuelo(V0, g_t), tiempo_vuelo(V0, g_r))
+    t0 = 0.14 * t_sub_min
+    t1 = 0.44 * t_sub_min
+    t2 = 0.62 * t_sub_min
+    if t_global < DUR_GANCHO:
+        t_sim = t0 + (t_global / DUR_GANCHO) * (t1 - t0)
+    elif t_global < DUR_GANCHO + DUR_REFERENCIA:
+        frac = (t_global - DUR_GANCHO) / DUR_REFERENCIA
+        t_sim = t1 + frac * (t2 - t1)
+    elif t_global < DUR_GANCHO + DUR_REFERENCIA + DUR_CAMBIO:
+        t_c = t_global - (DUR_GANCHO + DUR_REFERENCIA)
+        frac = min(1.0, t_c / 9.0)
+        t_sim = t2 + frac * (t_vuelo_max - t2)
+    else:
+        # 20–24 s: ciclo vivo de la simulación detrás de la caja de código.
+        t_n = (t_global - 20.0) / 4.0
+        t_sim = t0 + t_n * (t_vuelo_max - t0)
+    return t_sim, t_sim, f"t = {formatea(t_sim, 1)} s"
+
+
+def _dibujar_bola_y_estela(surf, cx, base_y, escala_px, t_cuerpo, g,
+                           atenuar=False, resaltar=False, etiqueta_m=None):
+    """Dibuja la bola, su estela de movimiento y opcionalmente su altura.
+
+    Parámetros:
+        surf: superficie pygame donde dibujar.
+        cx: centro horizontal del carril en píxeles.
+        base_y: coordenada y de partida sobre el planeta.
+        escala_px: píxeles por metro compartidos entre los dos carriles.
+        t_cuerpo: tiempo de vuelo recortado al aterrizaje del cuerpo.
+        g: gravedad del cuerpo en m/s².
+        atenuar: si True, dibuja la bola ligeramente atenuada.
+        resaltar: si True, rodea la bola con un halo blanco/dorado.
+        etiqueta_m: cadena opcional con la altura actual en metros.
+    Devuelve:
+        Coordenada y vertical del centro de la bola en píxeles.
+    """
+    h = max(0.0, altura(t_cuerpo, V0, g))
+    bola_y = base_y - h * escala_px
+    # Estela de 5 puntos anteriores para evidenciar movimiento desde t = 0.
+    paso_estela = 0.008 if g > 100 else 0.07
+    for k in (5, 4, 3, 2, 1):
+        t_atras = max(0.0, t_cuerpo - k * paso_estela)
+        h_atras = max(0.0, altura(t_atras, V0, g))
+        y_atras = base_y - h_atras * escala_px
+        radio = max(4, RADIO_BOLA - k * 3)
+        alfa = max(25, 115 - k * 18)
+        if atenuar:
+            alfa = alfa // 2
+        if abs(y_atras - bola_y) > 2:
+            velo = pygame.Surface((radio * 2, radio * 2), pygame.SRCALPHA)
+            pygame.draw.circle(velo, (255, 210, 63, alfa),
+                               (radio, radio), radio)
+            surf.blit(velo, (cx - radio, int(y_atras) - radio))
+    if resaltar:
+        halo = pygame.Surface((RADIO_BOLA * 4, RADIO_BOLA * 4), pygame.SRCALPHA)
+        pygame.draw.circle(halo, (204, 167, 87, 90),
+                           (RADIO_BOLA * 2, RADIO_BOLA * 2),
+                           int(RADIO_BOLA * 1.75))
+        pygame.draw.circle(halo, (248, 243, 234, 210),
+                           (RADIO_BOLA * 2, RADIO_BOLA * 2),
+                           int(RADIO_BOLA * 1.45), 3)
+        surf.blit(halo, (cx - RADIO_BOLA * 2, int(bola_y) - RADIO_BOLA * 2))
+    color_bola = _color("#A68D3E") if atenuar else _color(AMARILLO)
+    pygame.draw.circle(surf, color_bola, (cx, int(bola_y)), RADIO_BOLA)
+    brillo = _color(SUAVE) if atenuar else _color(BLANCO)
+    pygame.draw.circle(surf, brillo, (cx - 7, int(bola_y) - 7), 7)
+    if etiqueta_m is not None:
+        dibujar_texto_fondo(
+            surf, etiqueta_m, 28, BLANCO, cx,
+            int(bola_y) - RADIO_BOLA - 56,
+            fondo=(19, 19, 21, 230), peso=700)
+    return int(bola_y)
+
+
+def _dibujar_linea_pico(surf, cx, base_y, escala_px, h_max, color):
+    """Dibuja una línea discontinua en la altura máxima alcanzada por la bola.
+
+    Parámetros:
+        surf: superficie pygame donde dibujar.
+        cx: centro del carril en píxeles.
+        base_y: coordenada y de lanzamiento.
+        escala_px: píxeles por metro.
+        h_max: altura máxima en metros.
+        color: color en formato #RRGGBB.
     Devuelve:
         None.
     """
-    surf.blit(fondo, (0, 0))
-    cabecera(surf)
-    rival = resumen_cuerpo(clave)
-    tierra = resumen_cuerpo("tierra")
-    planeta = dibujar_planeta(clave, 520)
-    blitear_ajustado(surf, planeta, ANCHO // 2, 640, 900, 520)
-    dibujar_texto(surf, "TIERRA  vs  " + rival["nombre"].upper(), 96,
-                  BLANCO, ANCHO // 2, 1010, 1000, 1.05)
-    dibujar_onda(surf, 240, 840, 1180, 26, 120, tg * 2.0, DORADO, 6)
-    dibujar_texto(surf, "¿Dónde sube más alto una bola\nlanzada a 20 m/s?",
-                  48, DORADO, ANCHO // 2, 1240, 900, 1.3)
-    etiqueta_t = f"Tierra · g = {formatea(tierra['g'])} m/s²"
-    etiqueta_r = (f"{rival['nombre']} · g = "
-                  f"{formatea(rival['g'])} m/s²")
-    dibujar_texto_fondo(surf, etiqueta_t, 36, BLANCO, 300, 1560)
-    dibujar_texto_fondo(surf, etiqueta_r, 36, rival["color"], 780, 1560)
-    dibujar_texto(surf, f"Gravedad planetas · Episodio {episodio_num} de 8",
-                  34, SUAVE, ANCHO // 2, 1720, 900, 1.2)
+    yy = int(base_y - h_max * escala_px)
+    c = _color(color)
+    for x in range(cx - 140, cx + 140, 22):
+        pygame.draw.line(surf, c, (x, yy), (min(x + 12, cx + 140), yy), 2)
 
 
-def escena_intro(surf, fondo, clave, t, tg):
-    """Intro: los dos planetas con sus bolas y la velocidad inicial.
+# --- Escenas ---
+
+def escena_gancho(surf, fondo, clave, t, tg):
+    """0–3 s: Gancho a cuadro completo con las dos bolas ya subiendo en t = 0.
+
+    Muestra la pregunta en una sola línea, sin código ni cifras extra.
 
     Parámetros:
         surf: superficie pygame donde dibujar el fotograma.
@@ -348,124 +596,188 @@ def escena_intro(surf, fondo, clave, t, tg):
     """
     surf.blit(fondo, (0, 0))
     cabecera(surf)
+    pastilla_simulado(surf)
+    dibujar_texto(surf, "¿Dónde sube más alto una bola lanzada a 20 m/s?",
+                  35, BLANCO, ANCHO // 2, 198, 1020, 1.15, peso=800)
+    if clave == "sol":
+        dibujar_texto_fondo(surf, "Cámara lenta ×20", 26, DORADO,
+                            ANCHO // 2, 256, borde=DORADO, peso=700)
+    tierra = resumen_cuerpo("tierra")
     rival = resumen_cuerpo(clave)
-    dibujar_texto(surf, "MISMA BOLA, MISMA VELOCIDAD", 58, BLANCO,
-                  ANCHO // 2, 170, 1000, 1.2)
-    for cx, cuerpo in [(270, resumen_cuerpo("tierra")),
-                       (810, rival)]:
-        planeta = dibujar_planeta(cuerpo["clave"], 280)
-        blitear_ajustado(surf, planeta, cx, 700, 340, 340)
-        dibujar_texto(surf, cuerpo["nombre"], 52, cuerpo["color"],
-                      cx, 900, 460, 1.2)
-        dibujar_texto(surf, f"g = {formatea(cuerpo['g'])} m/s²", 40,
-                      BLANCO, cx, 980, 460, 1.2)
-        # Bola sobre el planeta con flecha hacia arriba.
-        bola_y = 700 - 140 - RADIO_BOLA - int(6 * math.sin(tg * 3.0))
-        pygame.draw.circle(surf, _color(AMARILLO), (cx, bola_y), RADIO_BOLA)
-        pygame.draw.circle(surf, _color(BLANCO), (cx - 8, bola_y - 8), 8)
-        punta_y = bola_y - RADIO_BOLA - 70
-        pygame.draw.line(surf, _color(AMARILLO), (cx, bola_y - RADIO_BOLA - 8),
-                         (cx, punta_y + 18), 8)
-        pygame.draw.polygon(surf, _color(AMARILLO),
-                            [(cx, punta_y), (cx - 18, punta_y + 26),
-                             (cx + 18, punta_y + 26)])
-    dibujar_texto(surf, "v0 = 20 m/s hacia arriba", 52, DORADO,
-                  ANCHO // 2, 1160, 900, 1.2)
-    dibujar_texto(surf, "Sin aire. Solo cambia la gravedad.",
-                  52, BLANCO, ANCHO // 2, 1300, 900, 1.35)
-    dibujar_texto(surf, "La bola regresa con la misma rapidez\ncon la que salió.",
-                  40, SUAVE, ANCHO // 2, 1520, 900, 1.35)
+    t_real, _, _ = _tiempo_fisica(clave, tg)
+    suelo_y = 1430
+    base_y = suelo_y - 195
+    h_esc = H_ESCALA_SOL if clave == "sol" else max(tierra["h_max"],
+                                                    rival["h_max"])
+    escala_px = 780.0 / h_esc
+    for cx, cuerpo in [(290, tierra), (790, rival)]:
+        dibujar_texto(surf, cuerpo["nombre"].upper(), 44, cuerpo["color"],
+                      cx, 330, 420, 1.1, peso=800)
+        planeta = dibujar_planeta(cuerpo["clave"], 200)
+        blitear_ajustado(surf, planeta, cx, suelo_y - 80, 260, 260)
+        pygame.draw.line(surf, _color(cuerpo["color"]),
+                         (cx - 210, suelo_y), (cx + 210, suelo_y), 6)
+        t_cuerpo = min(t_real, cuerpo["t_vuelo"])
+        _dibujar_bola_y_estela(surf, cx, base_y, escala_px, t_cuerpo,
+                               cuerpo["g"])
 
 
-def _base_vuelo(surf, fondo, clave):
-    """Dibuja la parte fija de la escena del vuelo (carriles y gráficas).
+def escena_referencia(surf, fondo, clave, t, tg):
+    """3–10 s: Referencia señalando cada bola y su gravedad (una cifra por plano).
+
+    De 3 a 6,5 s destaca la Tierra (g = 9,81 m/s²); de 6,5 a 10 s destaca
+    el cuerpo rival con su valor de gravedad.
+
+    Parámetros:
+        surf: superficie pygame donde dibujar el fotograma.
+        fondo: superficie con el fondo estrellado.
+        clave: clave del cuerpo rival del episodio.
+        t: tiempo local dentro de la escena (0–7 s).
+        tg: tiempo global del vídeo, en s.
+    Devuelve:
+        None.
+    """
+    surf.blit(fondo, (0, 0))
+    cabecera(surf)
+    pastilla_simulado(surf)
+    tierra = resumen_cuerpo("tierra")
+    rival = resumen_cuerpo(clave)
+    foco_tierra = t < (DUR_REFERENCIA / 2.0)
+    activo = tierra if foco_tierra else rival
+    dibujar_texto_fondo(
+        surf,
+        f"{activo['nombre']} · g = {formatea(activo['g'])} m/s²",
+        40, activo["color"], ANCHO // 2, 196,
+        fondo=(24, 24, 30, 235), borde=activo["color"], peso=800)
+    if clave == "sol" and not foco_tierra:
+        dibujar_texto(surf, "Vuelo en cámara lenta ×20", 26, DORADO,
+                      ANCHO // 2, 278, 900, 1.1, peso=700)
+    t_real, _, _ = _tiempo_fisica(clave, tg)
+    suelo_y = 1430
+    base_y = suelo_y - 195
+    h_esc = H_ESCALA_SOL if clave == "sol" else max(tierra["h_max"],
+                                                    rival["h_max"])
+    escala_px = 780.0 / h_esc
+    for cx, cuerpo in [(290, tierra), (790, rival)]:
+        es_activo = (cuerpo["clave"] == activo["clave"])
+        color_nom = cuerpo["color"] if es_activo else SUAVE
+        dibujar_texto(surf, cuerpo["nombre"].upper(), 44, color_nom,
+                      cx, 330, 420, 1.1, peso=800 if es_activo else 500)
+        planeta = dibujar_planeta(cuerpo["clave"], 200)
+        blitear_ajustado(surf, planeta, cx, suelo_y - 80, 260, 260)
+        color_linea = cuerpo["color"] if es_activo else "#4B4752"
+        pygame.draw.line(surf, _color(color_linea),
+                         (cx - 210, suelo_y), (cx + 210, suelo_y), 6)
+        t_cuerpo = min(t_real, cuerpo["t_vuelo"])
+        bola_y = _dibujar_bola_y_estela(
+            surf, cx, base_y, escala_px, t_cuerpo, cuerpo["g"],
+            atenuar=not es_activo, resaltar=es_activo)
+        if es_activo:
+            # Señalizador visual hacia la bola destacada.
+            pygame.draw.line(surf, _color(cuerpo["color"]),
+                             (cx, 405), (cx, max(420, bola_y - 46)), 3)
+
+
+def _base_cambio(surf, fondo, clave):
+    """Dibuja la parte estática de la escena Cambio (carriles y ejes).
 
     Parámetros:
         surf: superficie pygame donde dibujar.
         fondo: superficie con el fondo estrellado.
         clave: clave del cuerpo rival del episodio.
     Devuelve:
-        Diccionario con la geometría de la escena: centros de carril,
-        rectángulos de las gráficas y límites de sus ejes.
+        Diccionario con la geometría de carriles y gráficas.
     """
     surf.blit(fondo, (0, 0))
     cabecera(surf)
-    rival = resumen_cuerpo(clave)
+    pastilla_simulado(surf)
     tierra = resumen_cuerpo("tierra")
-    if clave == "sol":
-        titulo = "VUELO A CÁMARA LENTA ×20 · v0 = 20 m/s"
-        tam_titulo = 32
-    else:
-        titulo = "LANZAMIENTO SIMULTÁNEO · v0 = 20 m/s"
-        tam_titulo = 36
-    dibujar_texto(surf, titulo, tam_titulo, DORADO, ANCHO // 2, 130, 1020, 1.2)
+    rival = resumen_cuerpo(clave)
+    suelo_y = 955
+    base_y = suelo_y - 130
+    h_esc = H_ESCALA_SOL if clave == "sol" else max(tierra["h_max"],
+                                                    rival["h_max"])
+    escala_px = 460.0 / h_esc
     carriles = []
-    for cx, cuerpo in [(270, tierra), (810, rival)]:
-        dibujar_texto(surf, cuerpo["nombre"].upper(), 46,
-                      cuerpo["color"], cx, 190, 460, 1.1)
-        dibujar_texto(
-            surf,
-            f"g = {formatea(cuerpo['g'])} m/s² · máx "
-            f"{formatea(cuerpo['h_max'])} m · {formatea(cuerpo['t_vuelo'])} s",
-            28, SUAVE, cx, 248, 500, 1.2)
-        # Planeta en el suelo del carril.
-        planeta = dibujar_planeta(cuerpo["clave"], 150)
-        blitear_ajustado(surf, planeta, cx, SUELO_Y - 60, 200, 200)
+    for cx, cuerpo in [(280, tierra), (760, rival)]:
+        dibujar_texto(surf, cuerpo["nombre"].upper(), 40, cuerpo["color"],
+                      cx, 256, 420, 1.1, peso=800)
+        planeta = dibujar_planeta(cuerpo["clave"], 130)
+        blitear_ajustado(surf, planeta, cx, suelo_y - 55, 180, 180)
         pygame.draw.line(surf, _color(cuerpo["color"]),
-                         (cx - 240, SUELO_Y), (cx + 240, SUELO_Y), 6)
+                         (cx - 190, suelo_y), (cx + 190, suelo_y), 5)
         carriles.append({"cx": cx, "cuerpo": cuerpo})
-    # Paneles de las gráficas en vivo.
-    geometria = {"carriles": carriles}
     t_max_graf = max(tierra["t_vuelo"], rival["t_vuelo"])
     if clave == "sol":
-        # En el Sol el eje de tiempo es el tiempo mostrado (cámara
-        # lenta): un lanzamiento dura t_vuelo × 20 segundos en pantalla.
         t_max_graf = rival["t_vuelo"] * CAMARA_LENTA_SOL
     a_max = max(30.0, math.ceil(max(tierra["g"], rival["g"]) * 1.15 / 10) * 10)
+    geometria = {
+        "carriles": carriles,
+        "suelo_y": suelo_y,
+        "base_y": base_y,
+        "escala_px": escala_px,
+    }
+    # Gráficas colocadas dentro de la zona segura (y <= 1500, x <= 965).
     for i, (titulo_g, x0, x1) in enumerate([
-            ("VELOCIDAD (m/s)", 30, 520),
-            ("ACELERACIÓN (m/s²)", 560, 1050)]):
-        y0, y1 = 1300, 1700
-        dibujar_texto(surf, titulo_g, 34, BLANCO, (x0 + x1) // 2, 1230,
-                      x1 - x0, 1.1)
+            ("VELOCIDAD (m/s)", 38, 488),
+            ("ACELERACIÓN (m/s²)", 515, 965)]):
+        y0, y1 = 1110, 1465
+        dibujar_texto(surf, titulo_g, 26, BLANCO, (x0 + x1) // 2, 1066,
+                      x1 - x0, 1.1, peso=700)
         pygame.draw.rect(surf, _color("#1E1E22"), (x0, y0, x1 - x0, y1 - y0))
-        pygame.draw.rect(surf, _color("#3A3A40"), (x0, y0, x1 - x0, y1 - y0), 2)
-        geometria[f"graf{i}"] = {"x0": x0 + 64, "x1": x1 - 16,
-                                 "y0": y0 + 16, "y1": y1 - 44,
+        pygame.draw.rect(surf, _color("#3A3A40"),
+                         (x0, y0, x1 - x0, y1 - y0), 2)
+        gx0, gx1 = x0 + 62, x1 - 18
+        gy0, gy1 = y0 + 16, y1 - 42
+        geometria[f"graf{i}"] = {"x0": gx0, "x1": gx1,
+                                 "y0": gy0, "y1": gy1,
                                  "t_max": t_max_graf, "a_max": a_max}
-        # Rejilla y etiquetas de los ejes.
-        fuente = cargar_fuente(26)
         if i == 0:
             for valor in (-20, -10, 0, 10, 20):
-                yy = (y0 + 16) + (1 - (valor + 25) / 50) * (y1 - y0 - 60)
+                yy = gy0 + (1 - (valor + 25) / 50) * (gy1 - gy0)
                 pygame.draw.line(surf, _color("#2E2E33"),
-                                 (x0 + 64, yy), (x1 - 16, yy), 1)
-                img = fuente.render(f"{valor}", True, _color(SUAVE))
-                surf.blit(img, (x0 + 14, yy - 13))
-            for tt in (0, t_max_graf / 2, t_max_graf):
-                xx = (x0 + 64) + (tt / t_max_graf) * (x1 - x0 - 80)
-                img = fuente.render(formatea(tt, 1), True, _color(SUAVE))
-                surf.blit(img, (xx - 14, y1 - 36))
+                                 (gx0, yy), (gx1, yy), 1)
+                img = _render_linea_surface(f"{valor}", 20, SUAVE, 600)
+                surf.blit(img, (x0 + 10, yy - img.get_height() // 2))
         else:
-            # Paso de la rejilla adaptado al rango: con el Sol el eje
-            # llega a -320 m/s² y un paso de 10 amontonaría las etiquetas.
             paso_a = 10 if a_max <= 60 else 50
             for valor in range(0, int(a_max) + 1, paso_a):
-                yy = (y0 + 16) + (valor / a_max) * (y1 - y0 - 60)
+                yy = gy0 + (valor / a_max) * (gy1 - gy0)
                 pygame.draw.line(surf, _color("#2E2E33"),
-                                 (x0 + 64, yy), (x1 - 16, yy), 1)
+                                 (gx0, yy), (gx1, yy), 1)
                 etiqueta = "0" if valor == 0 else f"-{valor}"
-                img = fuente.render(etiqueta, True, _color(SUAVE))
-                surf.blit(img, (x0 + 8, yy - 13))
-            for tt in (0, t_max_graf / 2, t_max_graf):
-                xx = (x0 + 64) + (tt / t_max_graf) * (x1 - x0 - 80)
-                img = fuente.render(formatea(tt, 1), True, _color(SUAVE))
-                surf.blit(img, (xx - 14, y1 - 36))
-        dibujar_texto(surf, "tiempo (s)", 26, SUAVE, (x0 + x1) // 2,
-                      y1 + 8, x1 - x0, 1.1)
-    dibujar_texto(surf, "Sin resistencia del aire · La bola vuelve con "
-                  "la misma rapidez", 32, SUAVE, ANCHO // 2, 1790, 1000, 1.2)
+                img = _render_linea_surface(etiqueta, 20, SUAVE, 600)
+                surf.blit(img, (x0 + 6, yy - img.get_height() // 2))
+        for tt in (0, t_max_graf / 2, t_max_graf):
+            xx = gx0 + (tt / t_max_graf) * (gx1 - gx0)
+            img = _render_linea_surface(formatea(tt, 1), 20, SUAVE, 600)
+            tx = min(max(gx0, xx - img.get_width() // 2),
+                     x1 - img.get_width() - 8)
+            surf.blit(img, (tx, y1 - 34))
+        dibujar_texto(surf, "tiempo (s)", 20, SUAVE, (x0 + x1) // 2,
+                      y1 + 10, x1 - x0, 1.1, peso=500)
+    dibujar_texto(surf, "Sin resistencia del aire · misma rapidez al volver",
+                  26, SUAVE, 502, 1520, 920, 1.2, peso=500)
     return geometria
+
+
+_CACHE_BASE_CAMBIO = {}
+
+
+def _base_cambio_cache(fondo, clave):
+    """Devuelve (superficie, geometría) cacheadas de la escena Cambio.
+
+    Parámetros:
+        fondo: superficie con el fondo estrellado.
+        clave: clave del cuerpo rival del episodio.
+    Devuelve:
+        Tupla (superficie_base, geometria).
+    """
+    if clave not in _CACHE_BASE_CAMBIO:
+        base = pygame.Surface((ANCHO, ALTO))
+        geometria = _base_cambio(base, fondo, clave)
+        _CACHE_BASE_CAMBIO[clave] = (base, geometria)
+    return _CACHE_BASE_CAMBIO[clave]
 
 
 def _trazar_grafica(surf, geo, clave_graf, puntos, color):
@@ -493,125 +805,74 @@ def _trazar_grafica(surf, geo, clave_graf, puntos, color):
         pixeles.append((xx, yy))
     pygame.draw.lines(surf, _color(color), False, pixeles, 5)
     pygame.draw.circle(surf, _color(color),
-                       (int(pixeles[-1][0]), int(pixeles[-1][1])), 9)
+                       (int(pixeles[-1][0]), int(pixeles[-1][1])), 8)
     pygame.draw.circle(surf, _color(BLANCO),
                        (int(pixeles[-1][0]), int(pixeles[-1][1])), 3)
 
 
-# Caché de la base fija de la escena del vuelo, por episodio: se
-# construye una sola vez y cada fotograma solo la blitea (volver a
-# renderizar todo el texto en cada fotograma sería muy lento).
-_CACHE_BASE_VUELO = {}
+def _dibujar_simulacion_dual(surf, fondo, clave, tg, mostrar_titulos=True):
+    """Dibuja la simulación dual con carriles a misma escala y gráficas en vivo.
 
-
-def _base_vuelo_cache(fondo, clave):
-    """Devuelve (superficie, geometría) de la base fija del vuelo.
+    Reutilizada tanto en Cambio (10–20 s) como de fondo vivo en Núcleo técnico
+    (20–24 s).
 
     Parámetros:
+        surf: superficie pygame donde dibujar.
         fondo: superficie con el fondo estrellado.
         clave: clave del cuerpo rival del episodio.
-    Devuelve:
-        Tupla con la superficie ya dibujada y la geometría que
-        devuelve _base_vuelo. La primera llamada construye la base;
-        las siguientes reutilizan la cacheada.
-    """
-    if clave not in _CACHE_BASE_VUELO:
-        base = pygame.Surface((ANCHO, ALTO))
-        geometria = _base_vuelo(base, fondo, clave)
-        _CACHE_BASE_VUELO[clave] = (base, geometria)
-    return _CACHE_BASE_VUELO[clave]
-
-
-def escena_vuelo(surf, fondo, clave, t, tg, geometria):
-    """Escena del vuelo: las dos bolas suben y bajan con gráficas en vivo.
-
-    La escala vertical es propia de cada carril (la altura máxima de
-    ese cuerpo llena el carril); los metros se leen en la etiqueta de
-    cada bola, así que el vuelo corto de Júpiter o del Sol también se ve.
-
-    Parámetros:
-        surf: superficie pygame donde dibujar el fotograma.
-        fondo: superficie con el fondo estrellado.
-        clave: clave del cuerpo rival del episodio.
-        t: tiempo local dentro de la escena, en s.
         tg: tiempo global del vídeo, en s.
-        geometria: no se usa (la base fija vive en la caché).
+        mostrar_titulos: si True, dibuja el título superior y la pastilla de t.
     Devuelve:
         None.
     """
-    base, geometria = _base_vuelo_cache(fondo, clave)
+    base, geometria = _base_cambio_cache(fondo, clave)
     surf.blit(base, (0, 0))
-    tierra = resumen_cuerpo("tierra")
-    rival = resumen_cuerpo(clave)
-    cuerpos = [tierra, rival]
-    if clave == "sol":
-        # Dos lanzamientos a cámara lenta: t es tiempo mostrado.
-        dur_lanz = rival["t_vuelo"] * CAMARA_LENTA_SOL
-        t_ef = min(t, 2 * dur_lanz - 1e-9)
-        lanzamiento = min(2, int(t_ef // dur_lanz) + 1)
-        t_real = (t_ef % dur_lanz) / CAMARA_LENTA_SOL
-        t_mostrado = t_ef % dur_lanz
-        texto_t = f"t = {formatea(t_mostrado, 1)} s · lanzamiento {lanzamiento} de 2"
-    else:
-        t_real = t
-        t_mostrado = t
-        texto_t = f"t = {formatea(t, 1)} s"
-    for carril, cuerpo in zip(geometria["carriles"], cuerpos):
-        cx = carril["cx"]
-        g = cuerpo["g"]
-        t_vuelo = cuerpo["t_vuelo"]
-        t_cuerpo = min(t_real, t_vuelo)
-        h = max(0.0, altura(t_cuerpo, V0, g))
-        # La bola despega desde la parte superior del planeta del suelo.
-        base_y = SUELO_Y - 150
-        escala_px = 600.0 / cuerpo["h_max"]
-        bola_y = base_y - h * escala_px
-        # Estela: tres posiciones anteriores, cada vez más transparentes.
-        for k in (3, 2, 1):
-            t_atras = max(0.0, t_cuerpo - k * 0.09)
-            h_atras = max(0.0, altura(t_atras, V0, g))
-            y_atras = base_y - h_atras * escala_px
-            radio = RADIO_BOLA - k * 5
-            if radio > 4 and abs(y_atras - bola_y) > 2:
-                velo = pygame.Surface((radio * 2, radio * 2), pygame.SRCALPHA)
-                pygame.draw.circle(velo, (255, 210, 63, 90),
-                                   (radio, radio), radio)
-                surf.blit(velo, (cx - radio, int(y_atras) - radio))
-        pygame.draw.circle(surf, _color(AMARILLO), (cx, int(bola_y)),
-                           RADIO_BOLA)
-        pygame.draw.circle(surf, _color(BLANCO), (cx - 8, int(bola_y) - 8), 8)
-        etiqueta = f"{formatea(h, 1)} m"
-        dibujar_texto_fondo(surf, etiqueta, 34, BLANCO, cx,
-                            int(bola_y) - RADIO_BOLA - 58)
-        # Trazas de velocidad y aceleración hasta el tiempo mostrado.
-        paso = 0.05
-        n = int(t_cuerpo / paso) + 1
-        puntos_v = [(i * paso, velocidad(i * paso, V0, g))
-                    for i in range(n)]
-        puntos_a = [(i * paso, -g) for i in range(n)]
-        # El eje de tiempo de las gráficas es el tiempo mostrado.
-        puntos_v_m = [(min(tt, geometria["graf0"]["t_max"]), vv)
-                      for tt, vv in puntos_v]
-        puntos_a_m = [(min(tt, geometria["graf1"]["t_max"]), aa)
-                      for tt, aa in puntos_a]
+    t_real, t_mostrado, texto_info = _tiempo_fisica(clave, tg)
+    if mostrar_titulos:
         if clave == "sol":
-            # En cámara lenta el eje es el tiempo mostrado del lanzamiento.
-            puntos_v_m = [(tt * CAMARA_LENTA_SOL, vv)
+            titulo = "CÁMARA LENTA ×20 · v0 = 20 m/s"
+        else:
+            titulo = "VELOCIDAD Y ACELERACIÓN · v0 = 20 m/s"
+        dibujar_texto(surf, titulo, 30, DORADO, ANCHO // 2, 198,
+                      1000, 1.15, peso=700)
+    base_y = geometria["base_y"]
+    escala_px = geometria["escala_px"]
+    for carril in geometria["carriles"]:
+        cx = carril["cx"]
+        cuerpo = carril["cuerpo"]
+        g = cuerpo["g"]
+        t_cuerpo = min(t_real, cuerpo["t_vuelo"])
+        h = max(0.0, altura(t_cuerpo, V0, g))
+        if t_cuerpo >= cuerpo["t_subida"]:
+            _dibujar_linea_pico(surf, cx, base_y, escala_px,
+                                cuerpo["h_max"], cuerpo["color"])
+        _dibujar_bola_y_estela(
+            surf, cx, base_y, escala_px, t_cuerpo, g,
+            etiqueta_m=f"{formatea(h, 1)} m")
+        paso = 0.004 if clave == "sol" else 0.04
+        n = max(2, int(t_cuerpo / paso) + 1)
+        puntos_v = [(min(i * paso, t_cuerpo),
+                     velocidad(min(i * paso, t_cuerpo), V0, g))
+                    for i in range(n)]
+        puntos_a = [(min(i * paso, t_cuerpo), -g) for i in range(n)]
+        if clave == "sol":
+            puntos_v_m = [(tt * CAMARA_LENTA_SOL, vv) for tt, vv in puntos_v]
+            puntos_a_m = [(tt * CAMARA_LENTA_SOL, aa) for tt, aa in puntos_a]
+        else:
+            puntos_v_m = [(min(tt, geometria["graf0"]["t_max"]), vv)
                           for tt, vv in puntos_v]
-            puntos_a_m = [(tt * CAMARA_LENTA_SOL, aa)
+            puntos_a_m = [(min(tt, geometria["graf1"]["t_max"]), aa)
                           for tt, aa in puntos_a]
         _trazar_grafica(surf, geometria["graf0"], "v", puntos_v_m,
                         cuerpo["color"])
         _trazar_grafica(surf, geometria["graf1"], "a", puntos_a_m,
                         cuerpo["color"])
-    dibujar_texto_fondo(surf, texto_t, 36, BLANCO, ANCHO // 2, 1140)
-    if t >= max(tierra["t_vuelo"], rival["t_vuelo"]) and clave != "sol":
-        dibujar_texto(surf, "¡Las dos bolas aterrizaron!", 44, DORADO,
-                      ANCHO // 2, 1790, 1000, 1.1)
+    if mostrar_titulos:
+        dibujar_texto_fondo(surf, texto_info, 28, BLANCO, 502, 982, peso=700)
 
 
-def escena_comparacion(surf, fondo, clave, t, tg):
-    """Comparación con barras: altura máxima y tiempo de vuelo.
+def escena_cambio(surf, fondo, clave, t, tg):
+    """10–20 s: Las bolas siguen subiendo y divergen con gráficas en vivo.
 
     Parámetros:
         surf: superficie pygame donde dibujar el fotograma.
@@ -622,33 +883,159 @@ def escena_comparacion(surf, fondo, clave, t, tg):
     Devuelve:
         None.
     """
+    _dibujar_simulacion_dual(surf, fondo, clave, tg, mostrar_titulos=True)
+
+
+def escena_nucleo_tecnico(surf, fondo, clave, t, tg):
+    """20–24 s: Fragmento fijo de física real sobre la simulación viva.
+
+    Muestra líneas reales de src/gravedad_planetas/fisica.py en letra
+    grande, sin recortes ni desplazamiento.
+
+    Parámetros:
+        surf: superficie pygame donde dibujar el fotograma.
+        fondo: superficie con el fondo estrellado.
+        clave: clave del cuerpo rival del episodio.
+        t: tiempo local dentro de la escena, en s.
+        tg: tiempo global del vídeo, en s.
+    Devuelve:
+        None.
+    """
+    _dibujar_simulacion_dual(surf, fondo, clave, tg, mostrar_titulos=False)
+    velo = pygame.Surface((ANCHO, ALTO), pygame.SRCALPHA)
+    velo.fill((19, 19, 21, 175))
+    surf.blit(velo, (0, 0))
+    cabecera(surf)
+    pastilla_simulado(surf)
+    dibujar_texto(surf, "FÍSICA REAL EN PYTHON", 38, DORADO, ANCHO // 2,
+                  208, 960, 1.1, peso=800)
+    # Caja estilo terminal Reox Lab (fija durante los 4 s).
+    x0, y0, ancho_caja, alto_caja = 68, 415, 944, 650
+    pygame.draw.rect(surf, _color("#1B1815"),
+                     (x0, y0, ancho_caja, alto_caja), border_radius=16)
+    pygame.draw.rect(surf, _color(DORADO),
+                     (x0, y0, ancho_caja, alto_caja), width=3,
+                     border_radius=16)
+    # Barra superior de terminal.
+    pygame.draw.rect(surf, _color("#2A2421"),
+                     (x0 + 2, y0 + 2, ancho_caja - 4, 62),
+                     border_top_left_radius=14, border_top_right_radius=14)
+    for idx, c_punto in enumerate((VINO, DORADO, "#9A938B")):
+        pygame.draw.circle(surf, _color(c_punto),
+                           (x0 + 34 + idx * 30, y0 + 33), 9)
+    fuente_ruta = cargar_fuente_mono(24)
+    img_ruta = fuente_ruta.render("src/gravedad_planetas/fisica.py",
+                                  True, _color(SUAVE))
+    surf.blit(img_ruta, (x0 + 135, y0 + 19))
+    fuente_cod = cargar_fuente_mono(34)
+    yy = y0 + 96
+    for linea in FRAGMENTO_CODIGO:
+        if linea == "":
+            yy += 24
+            continue
+        color_l = DORADO if linea.startswith("def ") else BLANCO
+        img = fuente_cod.render(linea, True, _color(color_l))
+        surf.blit(img, (x0 + 44, yy))
+        yy += 56
+    dibujar_texto_fondo(
+        surf, "Código completo enlazado en la descripción",
+        28, BLANCO, ANCHO // 2, y0 + alto_caja - 74,
+        fondo=(34, 30, 27, 250), borde="#4B4752", peso=600)
+
+
+def escena_contraste(surf, fondo, clave, t, tg):
+    """24–36 s: Barras de h_max (24–30 s) y t_vuelo (30–36 s) a misma escala.
+
+    Cumple «una cifra por plano» separando altura máxima y tiempo de
+    vuelo en dos planos de 6 s, señalando dónde divergen ambos cuerpos.
+
+    Parámetros:
+        surf: superficie pygame donde dibujar el fotograma.
+        fondo: superficie con el fondo estrellado.
+        clave: clave del cuerpo rival del episodio.
+        t: tiempo local dentro de la escena (0–12 s).
+        tg: tiempo global del vídeo, en s.
+    Devuelve:
+        None.
+    """
     surf.blit(fondo, (0, 0))
     cabecera(surf)
-    rival = resumen_cuerpo(clave)
+    pastilla_simulado(surf)
     tierra = resumen_cuerpo("tierra")
-    dibujar_texto(surf, "LOS NÚMEROS", 84, BLANCO, ANCHO // 2, 170, 900, 1.1)
-    dibujar_onda(surf, 300, 780, 300, 22, 110, tg * 2.0, DORADO, 6)
-    for titulo, y_base, campo, unidad in [
-            ("ALTURA MÁXIMA", 420, "h_max", "m"),
-            ("TIEMPO DE VUELO", 1000, "t_vuelo", "s")]:
-        dibujar_texto(surf, titulo, 44, DORADO, ANCHO // 2, y_base, 900, 1.1)
-        maximo = max(tierra[campo], rival[campo])
-        for j, cuerpo in enumerate([tierra, rival]):
-            y_barra = y_base + 90 + j * 150
-            dibujar_texto(surf, cuerpo["nombre"], 40, cuerpo["color"],
-                          150, y_barra + 8, 220, 1.1)
-            ancho_barra = int(560 * cuerpo[campo] / maximo)
-            pygame.draw.rect(surf, _color(cuerpo["color"]),
-                             (300, y_barra, ancho_barra, 64))
-            dibujar_texto(surf, f"{formatea(cuerpo[campo])} {unidad}", 44,
-                          BLANCO, 300 + ancho_barra + 95, y_barra + 6,
-                          190, 1.1)
-    dibujar_texto(surf, "Misma bola, misma velocidad inicial: 20 m/s.",
-                  38, SUAVE, ANCHO // 2, 1620, 900, 1.3)
+    rival = resumen_cuerpo(clave)
+    es_altura = t < (DUR_CONTRASTE / 2.0)
+    t_sub = t if es_altura else (t - DUR_CONTRASTE / 2.0)
+    progreso = min(1.0, max(0.0, t_sub / 1.1))
+    progreso = progreso * progreso * (3.0 - 2.0 * progreso)
+    if es_altura:
+        titulo = "ALTURA MÁXIMA"
+        subtitulo = "Misma velocidad inicial: 20 m/s · misma escala"
+        campo, unidad = "h_max", "m"
+        razon = rival["h_max"] / tierra["h_max"]
+        if rival["h_max"] >= tierra["h_max"]:
+            nota_div = (f"{rival['nombre']} sube {formatea(razon, 1)} "
+                        f"veces más alto que la Tierra")
+        else:
+            inv = tierra["h_max"] / rival["h_max"]
+            nota_div = (f"En {rival['nombre']} sube {formatea(inv, 1)} "
+                        f"veces menos que en la Tierra")
+    else:
+        titulo = "TIEMPO DE VUELO"
+        if clave == "sol":
+            subtitulo = "Tiempo real (vuelo mostrado ×20 más lento)"
+        else:
+            subtitulo = "Subida y bajada sin aire · misma escala"
+        campo, unidad = "t_vuelo", "s"
+        razon = rival["t_vuelo"] / tierra["t_vuelo"]
+        if rival["t_vuelo"] >= tierra["t_vuelo"]:
+            nota_div = (f"{rival['nombre']} tarda {formatea(razon, 1)} "
+                        f"veces más en volver")
+        else:
+            inv = tierra["t_vuelo"] / rival["t_vuelo"]
+            nota_div = (f"En {rival['nombre']} vuelve {formatea(inv, 1)} "
+                        f"veces antes que en la Tierra")
+    dibujar_texto(surf, titulo, 64, BLANCO, ANCHO // 2, 224, 960, 1.1,
+                  peso=800)
+    dibujar_texto(surf, subtitulo, 30, DORADO, ANCHO // 2, 322, 960, 1.2,
+                  peso=700)
+    dibujar_onda(surf, 320, 760, 405, 16, 110, tg * 2.0, DORADO, 5)
+    maximo = max(tierra[campo], rival[campo])
+    x_bar = 80
+    max_w = 640
+    y_top = 510
+    anchos = []
+    for j, cuerpo in enumerate([tierra, rival]):
+        yb = y_top + j * 255
+        dibujar_texto(surf, cuerpo["nombre"].upper(), 38, cuerpo["color"],
+                      x_bar, yb, 460, 1.1, peso=800,
+                      alineacion="izquierda")
+        w_objetivo = max(12, int(max_w * cuerpo[campo] / maximo))
+        w_actual = max(8, int(w_objetivo * progreso))
+        anchos.append(w_objetivo)
+        pygame.draw.rect(surf, _color("#24242A"),
+                         (x_bar, yb + 64, max_w, 72), border_radius=10)
+        pygame.draw.rect(surf, _color(cuerpo["color"]),
+                         (x_bar, yb + 64, w_actual, 72), border_radius=10)
+        valor_txt = f"{formatea(cuerpo[campo])} {unidad}"
+        dibujar_texto(surf, valor_txt, 42, BLANCO,
+                      x_bar + w_actual + 24, yb + 74, 280, 1.1,
+                      peso=800, alineacion="izquierda")
+    # Marca vertical de divergencia entre la 1.ª barra y el rótulo de la 2.ª
+    # (sin cruzar ni la etiqueta del segundo cuerpo ni las cifras).
+    x_corte = x_bar + min(anchos)
+    if progreso > 0.85:
+        for yy in range(y_top + 144, y_top + 240, 18):
+            pygame.draw.line(surf, _color(DORADO), (x_corte, yy),
+                             (x_corte, min(yy + 9, y_top + 240)), 3)
+    dibujar_texto_fondo(
+        surf, nota_div, 32, BLANCO, ANCHO // 2, 1085,
+        fondo=(28, 28, 34, 225), borde=DORADO, peso=700)
+    planeta = dibujar_planeta(clave, 190)
+    blitear_ajustado(surf, planeta, ANCHO // 2, 1340, 260, 220)
 
 
 def escena_veredicto(surf, fondo, clave, t, tg):
-    """Tarjeta final con el veredicto del episodio.
+    """36–42 s: Veredicto respondiendo la pregunta inicial con cifras medidas.
 
     Parámetros:
         surf: superficie pygame donde dibujar el fotograma.
@@ -661,56 +1048,60 @@ def escena_veredicto(surf, fondo, clave, t, tg):
     """
     surf.blit(fondo, (0, 0))
     cabecera(surf)
+    pastilla_simulado(surf)
     rival = resumen_cuerpo(clave)
-    planeta = dibujar_planeta(clave, 300)
-    blitear_ajustado(surf, planeta, ANCHO // 2, 480, 500, 400)
-    dibujar_texto(surf, "VEREDICTO", 72, DORADO, ANCHO // 2, 760, 900, 1.1)
-    dibujar_texto(surf, veredicto(clave), 56, BLANCO, ANCHO // 2, 920,
-                  940, 1.35)
     tierra = resumen_cuerpo("tierra")
+    planeta = dibujar_planeta(clave, 260)
+    blitear_ajustado(surf, planeta, ANCHO // 2, 390, 440, 320)
+    dibujar_texto(surf, "VEREDICTO", 64, DORADO, ANCHO // 2, 600, 900, 1.1,
+                  peso=800)
+    dibujar_texto(surf, veredicto(clave), 44, BLANCO, ANCHO // 2, 725,
+                  920, 1.35, peso=700)
     dibujar_texto_fondo(
         surf,
-        f"Tierra: {formatea(tierra['h_max'])} m · {formatea(tierra['t_vuelo'])} s",
-        34, BLANCO, ANCHO // 2, 1420)
+        f"Tierra: {formatea(tierra['h_max'])} m · "
+        f"{formatea(tierra['t_vuelo'])} s",
+        32, BLANCO, ANCHO // 2, 1270, borde=tierra["color"], peso=700)
     dibujar_texto_fondo(
         surf,
         f"{rival['nombre']}: {formatea(rival['h_max'])} m · "
         f"{formatea(rival['t_vuelo'])} s",
-        34, rival["color"], ANCHO // 2, 1500)
+        32, rival["color"], ANCHO // 2, 1370, borde=rival["color"],
+        peso=700)
 
 
-def escena_suscripcion(surf, fondo, t, tg):
-    """Tarjeta de suscripción al final de cada vídeo (solo al final).
+def escena_tarjeta_final(surf, t, tg):
+    """42–45 s: Tarjeta final única (3 s) con fondo vino #80001E.
+
+    Diseño único Reox Lab: «¡Suscríbete!» en dorado, lema «Ciencia y
+    tecnología sin humo» en blanco y @reoxlab en dorado. Solo al final.
 
     Parámetros:
         surf: superficie pygame donde dibujar el fotograma.
-        fondo: superficie con el fondo estrellado.
         t: tiempo local dentro de la escena, en s.
         tg: tiempo global del vídeo, en s.
     Devuelve:
         None.
     """
-    surf.blit(fondo, (0, 0))
-    dibujar_onda(surf, 300, 780, 560, 40, 130, tg * 1.5, DORADO, 8)
-    dibujar_texto(surf, "REOX LAB", 120, BLANCO, ANCHO // 2, 660, 1000, 1.05)
-    dibujar_texto(surf, "Ciencia y tecnología sin humo", 54, DORADO,
-                  ANCHO // 2, 860, 1000, 1.2)
-    dibujar_texto(surf, "@reoxlab", 64, BLANCO, ANCHO // 2, 1010, 900, 1.1)
-    dibujar_texto(surf, "Suscríbete para más física del Sistema Solar",
-                  40, SUAVE, ANCHO // 2, 1180, 900, 1.3)
-    dibujar_texto(surf, "Animación con Python (pygame)", 32, SUAVE,
-                  ANCHO // 2, 1500, 900, 1.2)
-    dibujar_texto(surf, "Música: “Heroic Age” de Kevin MacLeod "
-                  "(incompetech.com) · CC-BY 3.0", 30, SUAVE,
-                  ANCHO // 2, 1560, 960, 1.3)
-    dibujar_texto(surf, "Inspirado en el reel de @thephysanim", 30, SUAVE,
-                  ANCHO // 2, 1640, 900, 1.2)
+    surf.fill(_color(VINO))
+    logo = cargar_logo_v2(84)
+    if logo is not None:
+        surf.blit(logo, ((ANCHO - logo.get_width()) // 2, 470))
+    else:
+        dibujar_texto(surf, "REOX LAB", 96, BLANCO, ANCHO // 2, 460,
+                      960, 1.05, peso=800)
+    dibujar_texto(surf, "¡Suscríbete!", 84, DORADO, ANCHO // 2, 720,
+                  960, 1.1, peso=800)
+    dibujar_texto(surf, "Ciencia y tecnología sin humo", 46, BLANCO,
+                  ANCHO // 2, 920, 960, 1.2, peso=700)
+    dibujar_texto(surf, "@reoxlab", 60, DORADO, ANCHO // 2, 1100,
+                  900, 1.1, peso=800)
 
 
 # --- Fotograma y render ---
 
 def dibujar_fotograma(surf, fondo, clave, episodio_num, t_global):
-    """Dibuja el fotograma del instante t_global del episodio.
+    """Dibuja el fotograma del instante t_global del episodio (0–45 s).
 
     Parámetros:
         surf: superficie pygame donde dibujar el fotograma.
@@ -723,41 +1114,43 @@ def dibujar_fotograma(surf, fondo, clave, episodio_num, t_global):
     """
     partes = duraciones(clave)
     acumulado = 0.0
-    for escena in ["portada", "intro", "vuelo", "comparacion",
-                   "veredicto", "suscripcion"]:
+    orden = ["gancho", "referencia", "cambio", "nucleo",
+             "contraste", "veredicto", "tarjeta_final"]
+    for escena in orden:
         dur = partes[escena]
-        if t_global < acumulado + dur or escena == "suscripcion":
-            t_local = min(t_global - acumulado, dur - 1.0 / FPS)
-            if escena == "portada":
-                escena_portada(surf, fondo, clave, episodio_num, t_local,
-                               t_global)
-            elif escena == "intro":
-                escena_intro(surf, fondo, clave, t_local, t_global)
-            elif escena == "vuelo":
-                escena_vuelo(surf, fondo, clave, t_local, t_global, None)
-            elif escena == "comparacion":
-                escena_comparacion(surf, fondo, clave, t_local, t_global)
+        if t_global < acumulado + dur or escena == "tarjeta_final":
+            t_local = max(0.0, min(t_global - acumulado, dur - 1.0 / FPS))
+            if escena == "gancho":
+                escena_gancho(surf, fondo, clave, t_local, t_global)
+            elif escena == "referencia":
+                escena_referencia(surf, fondo, clave, t_local, t_global)
+            elif escena == "cambio":
+                escena_cambio(surf, fondo, clave, t_local, t_global)
+            elif escena == "nucleo":
+                escena_nucleo_tecnico(surf, fondo, clave, t_local, t_global)
+            elif escena == "contraste":
+                escena_contraste(surf, fondo, clave, t_local, t_global)
             elif escena == "veredicto":
                 escena_veredicto(surf, fondo, clave, t_local, t_global)
             else:
-                escena_suscripcion(surf, fondo, t_local, t_global)
+                escena_tarjeta_final(surf, t_local, t_global)
             return
         acumulado += dur
 
 
 def nombre_salida(clave):
-    """Devuelve el nombre de archivo del vídeo de un episodio.
+    """Devuelve el nombre de archivo del vídeo v1.1.0 de un episodio.
 
     Parámetros:
         clave: clave del cuerpo rival del episodio.
     Devuelve:
-        Nombre de archivo, p. ej. gravedad-planetas-venus-9x16.mp4.
+        Nombre de archivo, p. ej. gravedad-planetas-venus-9x16-v110.mp4.
     """
-    return f"gravedad-planetas-{clave}-9x16.mp4"
+    return f"gravedad-planetas-{clave}-9x16-v110.mp4"
 
 
 def renderizar_episodio(clave, salida_dir, fotogramas=None):
-    """Renderiza un episodio completo y le mezcla la música.
+    """Renderiza un episodio completo de 45,0 s y le mezcla la música.
 
     Parámetros:
         clave: clave del cuerpo rival del episodio.
@@ -807,12 +1200,9 @@ def renderizar_episodio(clave, salida_dir, fotogramas=None):
     if proceso.returncode != 0:
         raise RuntimeError(f"ffmpeg falló con código {proceso.returncode}")
     # Mezcla de la música: mismo fragmento en todos los episodios, con
-    # entrada y salida suaves y volumen moderado bajo el texto.
+    # entrada y salida suaves y volumen moderado.
     if not MUSICA.exists():
-        print("AVISO: no se encontró la música; el vídeo queda sin audio",
-              flush=True)
-        ruta_silencio.rename(ruta_final)
-        return ruta_final
+        raise FileNotFoundError(f"No se encontró la música en {MUSICA}")
     comando_audio = [
         "ffmpeg", "-y", "-v", "error",
         "-i", str(ruta_silencio), "-i", str(MUSICA),

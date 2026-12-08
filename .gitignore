@@ -10,5 +10,7 @@ out/
 # Graphify (grafo local, no se versiona)
 graphify-out/
 
-# Ficheros temporales del render
+# Ficheros temporales del render y lanzador
 *.log
+launch.sh
+launch.out
