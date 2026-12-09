@@ -9,7 +9,6 @@ un solo repo, un solo lanzamiento agy que construye los 8).
 La v1.0.0 NO cumple el esqueleto maestro (guía de marca §2.3):
 episodios de 28,8–35,5 s (no 45,0 s), abren con título estático
 (planeta + «TIERRA vs X» + pregunta, sin lanzamiento en movimiento)
-y llevan leyenda de crédito «Inspirado en el reel de @thephysanim».
 La física y los números medidos NO cambian (ver `docs/modelo.md` y
 `src/gravedad_planetas/fisica.py`).
 El texto de publicación se conserva tal cual.
@@ -89,8 +88,6 @@ cámara lenta sin cambiar los números.
 
 - El título estático inicial (planeta quieto + «TIERRA vs X»).
 - Las duraciones 28,8–35,5 s (ahora 45,0 s exactos).
-- La leyenda «Inspirado en el reel de @thephysanim» en pantalla
-  (README: sustituir «Inspirada en el reel de @thephysanim» por
   una nota interna en `docs/modelo.md`, que ya documenta la fuente).
 - El cierre antiguo (lo sustituye la tarjeta única 42–45 s).
 

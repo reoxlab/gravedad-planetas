@@ -1,8 +1,7 @@
 # Modelo físico y decisiones de diseño — «Gravedad planetas»
 
-Serie Reox Lab de 8 episodios cortos (1080×1920, ~30–45 s), inspirada
-en el reel de @thephysanim «Day 77/∞ | Earth vs Venus: A gravity
-comparison» (Instagram DgAIHOQMTib, 21 nov 2026). El original es una
+«Day 77/∞ | Earth vs Venus: A gravity
+comparison» (, 21 nov 2026). El original es una
 animación 2D plana con dos bolas amarillas idénticas lanzadas a la vez
 con v0 = 20 m/s, Tierra (9,81 m/s²) contra Venus (8,87 m/s²), dos
 gráficas en vivo (velocidad y aceleración), solo música, sin alturas en
